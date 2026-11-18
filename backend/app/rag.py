@@ -1,5 +1,6 @@
 import hashlib
 import re
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -22,9 +23,9 @@ gemini_client = genai.Client(
     http_options=types.HttpOptions(
         timeout=30_000,
         retry_options=types.HttpRetryOptions(
-            attempts=3,
+            attempts=2,
             initial_delay=1.0,
-            max_delay=8.0,
+            max_delay=4.0,
             exp_base=2.0,
             jitter=1.0,
             http_status_codes=[500, 502, 503, 504],
@@ -47,10 +48,11 @@ NO_ANSWER_MESSAGE = (
 )
 
 EMBEDDING_BATCH_SIZE = 32
+EMBEDDING_WORKERS = 4
+MAX_ANSWER_TOKENS = 800
 
 
 def raise_api_error(error: errors.APIError) -> None:
-    """Convert API errors into readable application errors."""
     code = error.code
 
     if code in {500, 502, 503, 504}:
@@ -102,8 +104,8 @@ def clean_text(text: str) -> str:
 
 def split_text(
     text: str,
-    chunk_size: int = 1200,
-    overlap: int = 200,
+    chunk_size: int = 1400,
+    overlap: int = 150,
 ) -> list[str]:
     if chunk_size <= 0:
         raise ValueError(
@@ -176,50 +178,75 @@ def extract_pdf_chunks(
     return all_chunks
 
 
+def embed_batch(
+    batch: list[str],
+) -> list[list[float]]:
+    try:
+        response = gemini_client.models.embed_content(
+            model=settings.gemini_embedding_model,
+            contents=batch,
+        )
+    except errors.APIError as error:
+        raise_api_error(error)
+
+    returned_embeddings = response.embeddings or []
+
+    if len(returned_embeddings) != len(batch):
+        raise RuntimeError(
+            "The AI service returned an unexpected number "
+            "of embeddings. Please try again."
+        )
+
+    embeddings: list[list[float]] = []
+
+    for embedding in returned_embeddings:
+        values = embedding.values
+
+        if not values:
+            raise RuntimeError(
+                "The AI service returned an empty embedding."
+            )
+
+        embeddings.append(
+            [float(value) for value in values]
+        )
+
+    return embeddings
+
+
 def embed_texts(
     texts: list[str],
 ) -> list[list[float]]:
     if not texts:
         return []
 
-    all_embeddings: list[list[float]] = []
+    batches = [
+        texts[start:start + EMBEDDING_BATCH_SIZE]
+        for start in range(
+            0,
+            len(texts),
+            EMBEDDING_BATCH_SIZE,
+        )
+    ]
 
-    for start in range(
-        0,
-        len(texts),
-        EMBEDDING_BATCH_SIZE,
-    ):
-        batch = texts[start:start + EMBEDDING_BATCH_SIZE]
+    if len(batches) == 1:
+        return embed_batch(batches[0])
 
-        try:
-            response = gemini_client.models.embed_content(
-                model=settings.gemini_embedding_model,
-                contents=batch,
-            )
-        except errors.APIError as error:
-            raise_api_error(error)
+    with ThreadPoolExecutor(
+        max_workers=min(
+            EMBEDDING_WORKERS,
+            len(batches),
+        ),
+    ) as executor:
+        batch_results = list(
+            executor.map(embed_batch, batches)
+        )
 
-        returned_embeddings = response.embeddings or []
-
-        if len(returned_embeddings) != len(batch):
-            raise RuntimeError(
-                "The AI service returned an unexpected number "
-                "of embeddings. Please try again."
-            )
-
-        for embedding in returned_embeddings:
-            values = embedding.values
-
-            if not values:
-                raise RuntimeError(
-                    "The AI service returned an empty embedding."
-                )
-
-            all_embeddings.append(
-                [float(value) for value in values]
-            )
-
-    return all_embeddings
+    return [
+        embedding
+        for batch_embeddings in batch_results
+        for embedding in batch_embeddings
+    ]
 
 
 def index_document(
@@ -436,13 +463,9 @@ def normalize_citation_labels(
     )
 
 
-def generate_answer(
-    question: str,
-    matches: list[dict[str, Any]],
-) -> str:
-    context = build_context(matches)
-
-    system_instruction = f"""
+def create_generation_config() -> types.GenerateContentConfig:
+    config = {
+        "system_instruction": """
 You are ResearchOS, an evidence-based document research assistant.
 
 Answer using only the source context supplied with the question.
@@ -461,12 +484,32 @@ Security and answer rules:
 7. Never cite a source number that is absent from the context.
 8. Clearly mention if the provided sources contradict each other.
 9. Answer in English.
-10. Keep the answer clear, helpful, and concise.
+10. Keep the answer clear, concise, and focused.
 11. A footer or document title alone is not sufficient evidence
     for substantive claims.
 12. For summaries, summarize only what the provided excerpts support.
     Do not imply that omitted parts of the PDF were reviewed.
-"""
+""".format(
+            NO_ANSWER_MESSAGE=NO_ANSWER_MESSAGE
+        ),
+        "temperature": 0.1,
+        "max_output_tokens": MAX_ANSWER_TOKENS,
+    }
+
+    try:
+        return types.GenerateContentConfig(
+            **config,
+            thinking_level="low",
+        )
+    except TypeError:
+        return types.GenerateContentConfig(**config)
+
+
+def generate_answer(
+    question: str,
+    matches: list[dict[str, Any]],
+) -> str:
+    context = build_context(matches)
 
     prompt = f"""
 USER QUESTION:
@@ -480,10 +523,7 @@ SOURCE CONTEXT:
         response = gemini_client.models.generate_content(
             model=settings.gemini_model,
             contents=prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=system_instruction,
-                temperature=0.1,
-            ),
+            config=create_generation_config(),
         )
     except errors.APIError as error:
         raise_api_error(error)
