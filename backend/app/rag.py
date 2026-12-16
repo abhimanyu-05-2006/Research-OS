@@ -1,5 +1,6 @@
 import hashlib
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -184,14 +185,32 @@ def embed_batch(
     try:
         response = gemini_client.models.embed_content(
             model=settings.gemini_embedding_model,
-            contents=batch,
+            contents=[
+                types.Content(
+                    parts=[types.Part.from_text(text=text)]
+                )
+                for text in batch
+            ],
         )
     except errors.APIError as error:
+        print(
+            f"Embedding API failed: "
+            f"model={settings.gemini_embedding_model}, "
+            f"status={error.code}",
+            flush=True,
+        )
         raise_api_error(error)
 
     returned_embeddings = response.embeddings or []
 
     if len(returned_embeddings) != len(batch):
+        print(
+            f"Embedding count mismatch: "
+            f"model={settings.gemini_embedding_model}, "
+            f"expected={len(batch)}, "
+            f"received={len(returned_embeddings)}",
+            flush=True,
+        )
         raise RuntimeError(
             "The AI service returned an unexpected number "
             "of embeddings. Please try again."
@@ -284,7 +303,15 @@ def index_document(
     documents = [item["text"] for item in chunks]
     metadatas = [item["metadata"] for item in chunks]
 
+    embedding_started_at = time.perf_counter()
     embeddings = embed_texts(documents)
+
+    print(
+        f"INDEX_TIMING chunks={len(chunks)} "
+        f"embedding_seconds="
+        f"{time.perf_counter() - embedding_started_at:.2f}",
+        flush=True,
+    )
 
     collection.add(
         ids=ids,
@@ -493,13 +520,6 @@ Security and answer rules:
         temperature=0.1,
         max_output_tokens=MAX_ANSWER_TOKENS,
     )
-    try:
-        return types.GenerateContentConfig(
-            **config,
-            thinking_level="low",
-        )
-    except TypeError:
-        return types.GenerateContentConfig(**config)
 
 
 def generate_answer(
@@ -523,6 +543,12 @@ SOURCE CONTEXT:
             config=create_generation_config(),
         )
     except errors.APIError as error:
+        print(
+            f"Generation API failed: "
+            f"model={settings.gemini_model}, "
+            f"status={error.code}",
+            flush=True,
+        )
         raise_api_error(error)
 
     answer = (response.text or "").strip()
@@ -574,10 +600,20 @@ def answer_question(
     document_hash: str,
     top_k: int = 5,
 ) -> dict[str, Any]:
+    started_at = time.perf_counter()
+
     matches = search_documents(
         question=question,
         document_hash=document_hash,
         top_k=top_k,
+    )
+
+    retrieval_seconds = time.perf_counter() - started_at
+
+    print(
+        f"RESEARCH_TIMING retrieval_seconds="
+        f"{retrieval_seconds:.2f} matches={len(matches)}",
+        flush=True,
     )
 
     if not matches:
@@ -591,9 +627,19 @@ def answer_question(
             ],
         }
 
+    generation_started_at = time.perf_counter()
+
     answer = generate_answer(
         question=question,
         matches=matches,
+    )
+
+    print(
+        f"RESEARCH_TIMING generation_seconds="
+        f"{time.perf_counter() - generation_started_at:.2f} "
+        f"total_seconds={time.perf_counter() - started_at:.2f} "
+        f"model={settings.gemini_model}",
+        flush=True,
     )
 
     if answer.strip() == NO_ANSWER_MESSAGE:
